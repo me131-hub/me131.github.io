@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ape Parkour VR</title>
+<style>
+  body{margin:0;overflow:hidden;font-family:system-ui,sans-serif;background:#8fd0ff}
+  #ui{position:fixed;left:16px;bottom:16px;max-width:320px;background:#173b2a;color:#fff;padding:16px;border-radius:12px}
+  button{font:inherit;font-weight:700;padding:10px 18px;border:0;border-radius:8px;background:#ffcf33;color:#173b2a}
+</style>
+</head>
+<body>
+<div id="ui">
+  <p>Push off the ground with your hands to move. Grab walls by touching them and pull down to climb. Right stick turns.</p>
+  <button id="go" disabled>Looking for headset…</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const V = THREE.Vector3;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fd0ff);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 200);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x557755, 1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.5);
+sun.position.set(5, 10, 3);
+scene.add(sun);
+
+// ---------- Level: add your own with box(x, y, z, width, height, depth, color) ----------
+const boxes = [];
+function box(x,y,z,w,h,d,color){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);
+  scene.add(m);
+  boxes.push(new THREE.Box3().setFromObject(m));
+}
+box(0,-0.5,0, 40,1,40, 0x6b7077);                    // baseplate
+scene.add(new THREE.GridHelper(40, 20, 0xffffff, 0x999999));
+box(0,0.15,-3, 1.5,0.3,1.5, 0xe8663d);               // steps
+box(0,0.35,-5, 1.3,0.7,1.3, 0xf29e38);
+box(0,0.6,-7, 1.2,1.2,1.2, 0xffcf33);
+box(1.8,0.8,-9, 1.2,1.6,1.2, 0x4bb36b);              // jumps
+box(-0.2,0.9,-11.2, 1.2,1.8,1.2, 0x3aa7a3);
+box(0,1,-13.5, 3,2,1.5, 0x4d7fd1);
+box(0,2.25,-15, 3,4.5,0.6, 0x8a5a34);                // climbing wall
+box(0,4.35,-17, 3,0.3,3.4, 0x8a5a34);
+box(3.5,4.35,-17, 1.5,0.3,1.5, 0xe8663d);
+box(6.5,4.35,-16, 1.5,0.3,1.5, 0xf29e38);
+box(9.5,4.35,-14, 3,0.3,3, 0xffd700);                // finish
+const flag = new THREE.Mesh(new THREE.BoxGeometry(0.8,0.5,0.05), new THREE.MeshBasicMaterial({color:0xff3355}));
+flag.position.set(9.9,6,-14);
+const pole = new THREE.Mesh(new THREE.BoxGeometry(0.06,1.8,0.06), new THREE.MeshBasicMaterial({color:0xffffff}));
+pole.position.set(9.5,5.4,-14);
+scene.add(flag, pole);
+
+// ---------- Player ----------
+const rig = new THREE.Group();
+scene.add(rig);
+rig.add(camera);
+const HAND_R = 0.09, BODY_R = 0.2;
+const velocity = new V();
+let history = [], wasAnchored = false;
+
+const hands = [0,1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAND_R,16,12), new THREE.MeshLambertMaterial({color:0x7a4a2a}));
+  scene.add(mesh);
+  return {grip, mesh, pos:null, anchor:null, normal:new V()};
+});
+
+// Pushes a sphere out of every box. Returns the surface normal if it touched one.
+function collide(p, r){
+  let normal = null;
+  for (const b of boxes){
+    const c = b.clampPoint(p, new V());
+    const n = p.clone().sub(c);
+    const d = n.length();
+    if (d >= r) continue;
+    if (d > 1e-6){
+      n.divideScalar(d);
+      p.copy(c).addScaledVector(n, r);
+    } else {                       // centre is inside the box: leave by the nearest face
+      let best = Infinity, axis, side;
+      for (const a of ['x','y','z']){
+        if (p[a]-b.min[a] < best){ best = p[a]-b.min[a]; axis = a; side = -1; }
+        if (b.max[a]-p[a] < best){ best = b.max[a]-p[a]; axis = a; side = 1; }
+      }
+      n.set(0,0,0)[axis] = side;
+      p[axis] = (side > 0 ? b.max[axis] : b.min[axis]) + side*r;
+    }
+    normal = n;
+  }
+  return normal;
+}
+
+function worldOf(local){ rig.updateMatrixWorld(); return rig.localToWorld(local.clone()); }
+
+function respawn(){
+  rig.position.set(0,0,0);
+  velocity.set(0,0,0);
+  history = [];
+  hands.forEach(h => { h.pos = null; h.anchor = null; });
+}
+
+function moveHands(){
+  const push = new V();
+  let touching = 0;
+  for (const h of hands){
+    if (!h.grip.visible){ h.pos = h.anchor = null; continue; }
+    const target = worldOf(h.grip.position);
+    if (h.anchor){
+      const off = target.clone().sub(h.anchor);
+      // let go when the hand lifts away from the surface or stretches too far
+      if (off.dot(h.normal) > 0.015 || off.length() > 0.8) h.anchor = null;
+    }
+    if (!h.anchor){
+      const p = (h.pos || target).clone();
+      const step = target.clone().sub(p);
+      const count = Math.min(30, Math.ceil(step.length()/(HAND_R*0.5)) || 1);
+      step.divideScalar(count);
+      for (let i=0; i<count; i++){
+        p.add(step);
+        const n = collide(p, HAND_R);
+        if (n){ h.anchor = p.clone(); h.normal.copy(n); break; }
+      }
+      h.pos = p;
+    }
+    if (h.anchor){
+      h.pos = h.anchor.clone();
+      push.add(h.anchor.clone().sub(target));
+      touching++;
+    }
+    h.mesh.position.copy(h.pos);
+  }
+  if (touching) rig.position.add(push.divideScalar(touching));
+  return touching > 0;
+}
+
+function moveBody(){
+  for (const drop of [0, 0.5]){    // head, then body below it
+    const p = worldOf(camera.position);
+    p.y -= drop;
+    const before = p.clone();
+    const n = collide(p, BODY_R);
+    if (!n) continue;
+    rig.position.add(p.sub(before));
+    const into = velocity.dot(n);
+    if (into < 0) velocity.addScaledVector(n, -into);
+    if (n.y > 0.7){ velocity.x *= 0.8; velocity.z *= 0.8; }
+  }
+}
+
+let turned = false;
+function turn(){
+  for (const src of renderer.xr.getSession().inputSources){
+    if (src.handedness !== 'right' || !src.gamepad) continue;
+    const x = src.gamepad.axes[2] || 0;
+    if (Math.abs(x) > 0.7 && !turned){
+      const before = worldOf(camera.position);
+      rig.rotation.y -= Math.sign(x)*Math.PI/6;
+      rig.position.add(before.sub(worldOf(camera.position)));
+      hands.forEach(h => { h.pos = null; h.anchor = null; });
+    }
+    turned = Math.abs(x) > 0.7;
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1/30);
+  if (renderer.xr.isPresenting && dt > 0){
+    turn();
+    const start = rig.position.clone();
+    if (!wasAnchored){
+      velocity.y -= 9.8*dt;
+      rig.position.addScaledVector(velocity, dt);
+      moveBody();
+    }
+    const anchored = moveHands();
+    if (anchored){
+      moveBody();
+      history.push(rig.position.clone().sub(start).divideScalar(dt));
+      if (history.length > 6) history.shift();
+      velocity.set(0,0,0);
+    } else if (wasAnchored){       // launch: this is the gorilla jump
+      velocity.set(0,0,0);
+      history.forEach(v => velocity.add(v));
+      velocity.divideScalar(history.length || 1).multiplyScalar(1.2).clampLength(0, 7);
+      history = [];
+    }
+    wasAnchored = anchored;
+    if (rig.position.y < -10) respawn();
+  } else {
+    camera.position.set(8, 7, 3);
+    camera.lookAt(1, 1, -10);
+  }
+  renderer.render(scene, camera);
+});
+
+// ---------- Enter VR ----------
+const go = document.getElementById('go');
+function fail(msg){ go.textContent = msg; go.disabled = true; }
+if (!navigator.xr) fail('Open this in a VR headset browser');
+else navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+  if (!ok) return fail('No VR headset found');
+  go.disabled = false;
+  go.textContent = 'Enter VR';
+  go.onclick = async () => {
+    try {
+      const session = await navigator.xr.requestSession('immersive-vr', {requiredFeatures:['local-floor']});
+      camera.position.set(0,0,0);
+      camera.rotation.set(0,0,0);
+      rig.rotation.set(0,0,0);
+      respawn();
+      await renderer.xr.setSession(session);
+    } catch (e) { fail('Could not start VR: ' + e.message); }
+  };
+}).catch(() => fail('VR is blocked on this page'));
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
